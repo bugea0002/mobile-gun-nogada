@@ -1,0 +1,78 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Outfit", "Noto Sans KR", sans-serif;
+  --font-sans: "Noto Sans KR", "Outfit", sans-serif;
+
+  --color-canvas: #F8FAFC;
+  --color-surface: #FFFFFF;
+  --color-surface-elevated: #F1F5F9;
+  --color-border-subtle: rgba(15, 23, 42, 0.1);
+  --color-ink: #0F172A;
+  --color-ink-muted: #475569;
+  --color-accent: #D97706;
+  --color-accent-hover: #B45309;
+  --color-accent-ink: #FFFFFF;
+  --color-danger: #DC2626;
+  --color-safe: #059669;
+}
+
+:root {
+  color-scheme: light;
+  --ease-snappy: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.btn-snappy {
+  transition: transform 160ms var(--ease-snappy), opacity 160ms var(--ease-snappy), background-color 160ms var(--ease-snappy), border-color 160ms var(--ease-snappy);
+}
+
+.btn-snappy:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Custom subtle scrollbars for upgrade lists */
+.panel-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(71, 85, 105, 0.25) transparent;
+}
+
+.panel-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.panel-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.panel-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(71, 85, 105, 0.22);
+  border-radius: 9999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn-snappy {
+    transition: none;
+  }
+  .btn-snappy:active:not(:disabled) {
+    transform: none;
+  }
+}
