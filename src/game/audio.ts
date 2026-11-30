@@ -136,6 +136,42 @@ class GameAudio {
       osc.stop(t + 0.23);
     });
   }
+
+  public playReloadComplete(): void {
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(740, t);
+    osc.frequency.setValueAtTime(1110, t + 0.04);
+    gain.gain.setValueAtTime(0.045, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.11);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.12);
+  }
+
+  public playSpecialKill(): void {
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const notes = [659.25, 880, 1174.66];
+    notes.forEach((freq, idx) => {
+      const t = ctx.currentTime + idx * 0.045;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.065, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.19);
+    });
+  }
 }
 
 export const gameAudio = new GameAudio();

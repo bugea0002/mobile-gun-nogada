@@ -4,15 +4,19 @@ import { gameAudio } from './audio';
 import {
   BASE_CRIT_CHANCE,
   BASE_CRIT_MULTIPLIER,
+  ENEMY_VARIANTS,
   FEVER_DURATION_SEC,
+  SHOCKWAVE_COOLDOWN_SEC,
   calculateStolenGold,
   estimateGoldPerMinute,
   formatCompactNumber,
   formatGold,
   getAutoFireRate,
+  getCritChanceBonus,
+  getEffectiveSpawnInterval,
   getMapById,
+  getMasteryTotals,
   getMaxHp,
-  getReloadReduction,
   getTurnSpeedDeg,
   getWeaponAtk,
   getWeaponById,
@@ -21,28 +25,32 @@ import {
   MaterialLibrary,
   WeaponRig3D,
   buildEnemyModel,
+  buildMapEnvironmentProps,
   buildTurretPedestal,
   buildWeaponModel,
   createMaterialLibrary,
   createStudioFloorTexture,
   disposeObject3D,
 } from './models3d';
-import { BattleSnapshot, SaveState, WeaponData } from './types';
+import { BattleSnapshot, EnemyVariant, SaveState, WeaponData } from './types';
 
 interface Enemy3D {
   id: number;
+  variant: EnemyVariant;
   x: number;
   z: number;
   hp: number;
   maxHp: number;
+  goldMult: number;
   hitRadius: number;
   speed: number;
   hitFlash: number;
+  squash: number;
   angle: number;
   walkPhase: number;
   group: THREE.Group;
   bodyMeshes: THREE.Mesh[];
-  bodyMat: THREE.MeshStandardMaterial;
+  bodyMat: THREE.Material;
 }
 
 interface Projectile3D {
@@ -55,7 +63,7 @@ interface Projectile3D {
   knockback: number;
   radius: number;
   life: number;
-  mesh: THREE.Mesh;
+  group: THREE.Group;
 }
 
 interface Particle3D {
@@ -68,6 +76,14 @@ interface Particle3D {
   life: number;
   maxLife: number;
   mesh: THREE.Mesh;
+}
+
+interface PulseRing3D {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  life: number;
+  maxLife: number;
+  maxScale: number;
 }
 
 interface FloatingText {
@@ -94,17 +110,17 @@ interface PendingBurst {
 }
 
 export interface EngineCallbacks {
-  onGoldChange: (delta: number, isKillReward: boolean, stolenAmount?: number) => void;
+  onKill: (rewardGold: number, variant: EnemyVariant, clearStolenGold: boolean) => void;
+  onLootTaken: (stolenAmount: number) => void;
   onFeverGaugeChange: (gauge: number) => void;
   onConsecutiveLootWarning: (count: number) => void;
   onSnapshot: (snapshot: BattleSnapshot) => void;
 }
 
-const ARENA_SPAWN_RADIUS = 8.4;
+const ARENA_SPAWN_RADIUS = 8.5;
 const TURRET_HIT_RADIUS = 1.45;
 const RING_SEGMENTS = 64;
 
-// Pre-allocated vectors for zero-GC render loop
 const _projVec = new THREE.Vector3();
 
 function detectSoftwareGl(): boolean {
@@ -137,11 +153,13 @@ export class TurretGameEngine {
   private mats: MaterialLibrary;
   private envRT: THREE.WebGLRenderTarget;
 
-  // Floor & environment
+  // Floor & map diorama props
   private floorMesh: THREE.Mesh;
   private floorMat: THREE.MeshStandardMaterial;
   private floorTex: THREE.CanvasTexture | null = null;
   private rangeRingsGroup: THREE.Group;
+  private envPropsGroup: THREE.Group;
+  private currentMapId = 1;
 
   // Turret & weapon rig
   private turretRoot: THREE.Group;
@@ -149,21 +167,24 @@ export class TurretGameEngine {
   private weaponRig: WeaponRig3D;
   private currentWeaponTier = 1;
 
-  // 3D Floor Gauges (zero-allocation drawRange updates)
+  // 3D Floor Gauges (Outer HP + Inner Fever Gauge)
   private hpArcMesh: THREE.Mesh;
   private hpArcMat: THREE.MeshBasicMaterial;
-  private ammoArcMesh: THREE.Mesh;
-  private ammoArcMat: THREE.MeshBasicMaterial;
+  private feverArcMesh: THREE.Mesh;
+  private feverArcMat: THREE.MeshBasicMaterial;
 
   // Aim sightline
   private aimLine: THREE.Line;
   private aimLinePositions: Float32Array;
   private aimLineMat: THREE.LineBasicMaterial;
 
-  // Shared projectile / particle geometries & materials
+  // Shared projectile / trail / particle / ring geometries & materials
   private bulletGeo: THREE.CapsuleGeometry;
+  private trailGeo: THREE.CylinderGeometry;
   private particleGeo: THREE.BoxGeometry;
+  private pulseRingGeo: THREE.RingGeometry;
   private bulletMats: Record<string, THREE.MeshStandardMaterial>;
+  private trailMats: Record<string, THREE.MeshBasicMaterial>;
   private particleMats: Record<string, THREE.MeshStandardMaterial>;
 
   // Loop & dimensions
@@ -174,12 +195,13 @@ export class TurretGameEngine {
   private height = 420;
   private dpr = 1;
   private prefersReducedMotion = false;
-  private baseCamPos = new THREE.Vector3(0, 13.5, 11.2);
+  private baseCamPos = new THREE.Vector3(0, 13.8, 11.4);
 
   // Combat entities
   private enemies: Enemy3D[] = [];
   private projectiles: Projectile3D[] = [];
   private particles: Particle3D[] = [];
+  private pulseRings: PulseRing3D[] = [];
   private floatingTexts: FloatingText[] = [];
   private tapRipples: TapRipple[] = [];
   private pendingBursts: PendingBurst[] = [];
@@ -192,12 +214,8 @@ export class TurretGameEngine {
   private barrelToggle = 0;
   private hp = 100;
   private maxHp = 100;
-  private ammo = 6;
-  private maxAmmo = 6;
-  private isReloading = false;
-  private reloadTimer = 0;
-  private reloadDuration = 0.6;
-  private shotIndexInMag = 0;
+  private shotCounter = 0;
+  private shockwaveCooldown = 0;
 
   // Timers
   private spawnTimer = 0.45;
@@ -236,7 +254,7 @@ export class TurretGameEngine {
       this.prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     }
 
-    // 1. WebGL Renderer setup with Software-GL Guard
+    // 1. WebGL Renderer with Software-GL Guard
     this.isSoftwareGl = detectSoftwareGl();
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
@@ -255,7 +273,6 @@ export class TurretGameEngine {
     this.renderer.domElement.style.height = '100%';
     this.container.appendChild(this.renderer.domElement);
 
-    // WebGL context loss safety
     this.contextLostHandler = (e: Event) => {
       e.preventDefault();
       this.stop();
@@ -266,11 +283,12 @@ export class TurretGameEngine {
     this.renderer.domElement.addEventListener('webglcontextlost', this.contextLostHandler);
     this.renderer.domElement.addEventListener('webglcontextrestored', this.contextRestoredHandler);
 
-    // 2. Scene, Studio Environment & Fog
+    // 2. Scene, Studio Environment & Horizon Fog
     const initMap = getMapById(initialState.currentMapId);
+    this.currentMapId = initMap.id;
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(initMap.theme.bg);
-    this.scene.fog = new THREE.Fog(initMap.theme.bg, 19, 36);
+    this.scene.background = new THREE.Color(initMap.theme.fog);
+    this.scene.fog = new THREE.Fog(initMap.theme.fog, 22, 42);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
@@ -278,38 +296,39 @@ export class TurretGameEngine {
     pmrem.dispose();
 
     // 3. Camera
-    this.camera = new THREE.PerspectiveCamera(36, 1, 0.5, 65);
+    this.camera = new THREE.PerspectiveCamera(36, 1, 0.5, 70);
     this.camera.position.copy(this.baseCamPos);
-    this.camera.lookAt(0, 0.35, 0.3);
+    this.camera.lookAt(0, 0.35, 0.35);
 
     // 4. Balanced 3-Point Bright Gallery Lighting
     const hemiLight = new THREE.HemisphereLight(0xffffff, 0xe2e8f0, 0.95);
-    hemiLight.position.set(0, 20, 0);
+    hemiLight.position.set(0, 22, 0);
     this.scene.add(hemiLight);
 
     const keyLight = new THREE.DirectionalLight(0xfffbeb, 1.45);
-    keyLight.position.set(8, 16, 10);
+    keyLight.position.set(9, 17, 11);
     keyLight.castShadow = !this.isSoftwareGl;
     keyLight.shadow.mapSize.set(1024, 1024);
     keyLight.shadow.camera.near = 2;
-    keyLight.shadow.camera.far = 38;
-    keyLight.shadow.camera.left = -11;
-    keyLight.shadow.camera.right = 11;
-    keyLight.shadow.camera.top = 11;
-    keyLight.shadow.camera.bottom = -11;
+    keyLight.shadow.camera.far = 44;
+    keyLight.shadow.camera.left = -14;
+    keyLight.shadow.camera.right = 14;
+    keyLight.shadow.camera.top = 14;
+    keyLight.shadow.camera.bottom = -14;
     keyLight.shadow.bias = -0.0005;
     keyLight.shadow.normalBias = 0.025;
     this.scene.add(keyLight);
 
     const rimLight = new THREE.DirectionalLight(0xe0f2fe, 0.55);
-    rimLight.position.set(-9, 10, -10);
+    rimLight.position.set(-10, 10, -10);
     this.scene.add(rimLight);
 
     // 5. Material Library
     this.mats = createMaterialLibrary();
 
-    // 6. Extended Architectural White Studio Floor
+    // 6. Extended Architectural Studio Floor
     this.floorTex = createStudioFloorTexture(
+      initMap.id,
       initMap.theme,
       this.renderer.capabilities.getMaxAnisotropy()
     );
@@ -318,12 +337,12 @@ export class TurretGameEngine {
       roughness: 0.92,
       metalness: 0.02,
     });
-    this.floorMesh = new THREE.Mesh(new THREE.PlaneGeometry(58, 58), this.floorMat);
+    this.floorMesh = new THREE.Mesh(new THREE.PlaneGeometry(66, 66), this.floorMat);
     this.floorMesh.rotation.x = -Math.PI / 2;
     this.floorMesh.receiveShadow = true;
     this.scene.add(this.floorMesh);
 
-    // Subtle Architectural Range Rings on Floor
+    // Architectural Range Rings
     this.rangeRingsGroup = new THREE.Group();
     [3.8, 6.4, 8.6].forEach((radius) => {
       const ringGeo = new THREE.RingGeometry(radius - 0.03, radius + 0.03, 72);
@@ -343,13 +362,16 @@ export class TurretGameEngine {
     });
     this.scene.add(this.rangeRingsGroup);
 
+    // Map-specific 3D Diorama Props
+    this.envPropsGroup = buildMapEnvironmentProps(initMap.id, this.mats, !this.isSoftwareGl);
+    this.scene.add(this.envPropsGroup);
+
     // 7. Central Turret Pedestal + 3D Floor HP & Reload Gauges
     this.turretRoot = new THREE.Group();
     this.scene.add(this.turretRoot);
     const pedestal = buildTurretPedestal(this.mats, !this.isSoftwareGl);
     this.turretRoot.add(pedestal);
 
-    // Static track rings for HP & Ammo
     const createTrackRing = (inner: number, outer: number, y: number) => {
       const mesh = new THREE.Mesh(
         new THREE.RingGeometry(inner, outer, RING_SEGMENTS),
@@ -368,7 +390,6 @@ export class TurretGameEngine {
     this.turretRoot.add(createTrackRing(1.56, 1.72, 0.028));
     this.turretRoot.add(createTrackRing(1.34, 1.48, 0.028));
 
-    // Dynamic HP Arc
     const hpArcGeo = new THREE.RingGeometry(1.56, 1.72, RING_SEGMENTS);
     this.hpArcMat = new THREE.MeshBasicMaterial({
       color: 0x059669,
@@ -383,22 +404,20 @@ export class TurretGameEngine {
     this.hpArcMesh.position.y = 0.036;
     this.turretRoot.add(this.hpArcMesh);
 
-    // Dynamic Ammo / Reload Arc
-    const ammoArcGeo = new THREE.RingGeometry(1.34, 1.48, RING_SEGMENTS);
-    this.ammoArcMat = new THREE.MeshBasicMaterial({
+    const feverArcGeo = new THREE.RingGeometry(1.34, 1.48, RING_SEGMENTS);
+    this.feverArcMat = new THREE.MeshBasicMaterial({
       color: 0xd97706,
       side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -2,
       polygonOffsetUnits: -2,
     });
-    this.ammoArcMesh = new THREE.Mesh(ammoArcGeo, this.ammoArcMat);
-    this.ammoArcMesh.rotation.x = -Math.PI / 2;
-    this.ammoArcMesh.rotation.z = Math.PI / 2;
-    this.ammoArcMesh.position.y = 0.036;
-    this.turretRoot.add(this.ammoArcMesh);
+    this.feverArcMesh = new THREE.Mesh(feverArcGeo, this.feverArcMat);
+    this.feverArcMesh.rotation.x = -Math.PI / 2;
+    this.feverArcMesh.rotation.z = Math.PI / 2;
+    this.feverArcMesh.position.y = 0.036;
+    this.turretRoot.add(this.feverArcMesh);
 
-    // Weapon Pivot & Initial Weapon Model
     this.weaponPivot = new THREE.Group();
     this.turretRoot.add(this.weaponPivot);
     const initWeapon = getWeaponById(initialState.equippedWeaponId);
@@ -418,50 +437,62 @@ export class TurretGameEngine {
     this.aimLine = new THREE.Line(aimGeo, this.aimLineMat);
     this.scene.add(this.aimLine);
 
-    // 9. Shared Projectile & Particle Geometries/Materials
-    this.bulletGeo = new THREE.CapsuleGeometry(0.11, 0.34, 6, 10);
-    this.bulletGeo.rotateZ(Math.PI / 2); // oriented along +X
+    // 9. Shared Projectile, 3D Trail Ribbon, Particle & Pulse Ring Assets
+    this.bulletGeo = new THREE.CapsuleGeometry(0.11, 0.32, 6, 10);
+    this.bulletGeo.rotateZ(Math.PI / 2);
+
+    // Tapered 3D Bullet Trail Tail behind projectile (-X)
+    this.trailGeo = new THREE.CylinderGeometry(0.015, 0.095, 1.15, 6);
+    this.trailGeo.rotateZ(Math.PI / 2);
+
     this.particleGeo = new THREE.BoxGeometry(0.16, 0.16, 0.16);
+    this.pulseRingGeo = new THREE.RingGeometry(0.86, 1.0, 48);
+    this.pulseRingGeo.rotateX(-Math.PI / 2);
 
     this.bulletMats = {
-      tier0: new THREE.MeshStandardMaterial({
-        color: 0x1e293b,
-        roughness: 0.25,
-        metalness: 0.85,
-      }),
+      tier0: new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.25, metalness: 0.85 }),
       tier1: new THREE.MeshStandardMaterial({
         color: 0xd97706,
         emissive: 0xb45309,
-        emissiveIntensity: 0.35,
+        emissiveIntensity: 0.38,
         roughness: 0.22,
         metalness: 0.85,
       }),
       tier2: new THREE.MeshStandardMaterial({
         color: 0xea580c,
         emissive: 0xea580c,
-        emissiveIntensity: 0.55,
+        emissiveIntensity: 0.58,
         roughness: 0.2,
         metalness: 0.7,
       }),
       tier3: new THREE.MeshStandardMaterial({
         color: 0xf59e0b,
         emissive: 0xf59e0b,
-        emissiveIntensity: 0.9,
+        emissiveIntensity: 0.95,
         roughness: 0.15,
         metalness: 0.6,
       }),
       crit: new THREE.MeshStandardMaterial({
         color: 0xfbbf24,
         emissive: 0xd97706,
-        emissiveIntensity: 0.9,
+        emissiveIntensity: 0.95,
         roughness: 0.15,
         metalness: 0.75,
       }),
     };
 
+    this.trailMats = {
+      tier0: new THREE.MeshBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.42 }),
+      tier1: new THREE.MeshBasicMaterial({ color: 0xd97706, transparent: true, opacity: 0.52 }),
+      tier2: new THREE.MeshBasicMaterial({ color: 0xea580c, transparent: true, opacity: 0.6 }),
+      tier3: new THREE.MeshBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.7 }),
+      crit: new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.75 }),
+    };
+
     this.particleMats = {
       crimson: new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.5, metalness: 0.2 }),
-      amber: new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.35, metalness: 0.5 }),
+      amber: new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.3, metalness: 0.7 }),
+      emerald: new THREE.MeshStandardMaterial({ color: 0x059669, roughness: 0.4, metalness: 0.3 }),
       slate: new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.5, metalness: 0.4 }),
     };
 
@@ -488,11 +519,12 @@ export class TurretGameEngine {
       this.swapWeaponModel(weapon.tier);
     }
 
-    if (mapChanged) {
+    if (mapChanged || nextState.currentMapId !== this.currentMapId) {
       this.clearCombatEntities();
       this.lootHitTimestamps = [];
       this.spawnTimer = 0.35;
       this.hp = this.maxHp;
+      this.shockwaveCooldown = 0;
       this.applyMapTheme(nextState.currentMapId);
     }
 
@@ -508,18 +540,26 @@ export class TurretGameEngine {
   }
 
   private applyMapTheme(mapId: number): void {
+    this.currentMapId = mapId;
     const map = getMapById(mapId);
-    this.scene.background = new THREE.Color(map.theme.bg);
+    this.scene.background = new THREE.Color(map.theme.fog);
     if (this.scene.fog instanceof THREE.Fog) {
-      this.scene.fog.color.set(map.theme.bg);
+      this.scene.fog.color.set(map.theme.fog);
     }
     if (this.floorTex) this.floorTex.dispose();
     this.floorTex = createStudioFloorTexture(
+      map.id,
       map.theme,
       this.renderer.capabilities.getMaxAnisotropy()
     );
     this.floorMat.map = this.floorTex;
     this.floorMat.needsUpdate = true;
+
+    // Rebuild per-map 3D diorama props cleanly
+    this.scene.remove(this.envPropsGroup);
+    disposeObject3D(this.envPropsGroup);
+    this.envPropsGroup = buildMapEnvironmentProps(mapId, this.mats, !this.isSoftwareGl);
+    this.scene.add(this.envPropsGroup);
   }
 
   private clearCombatEntities(): void {
@@ -529,30 +569,19 @@ export class TurretGameEngine {
     }
     this.enemies = [];
     for (const p of this.projectiles) {
-      this.scene.remove(p.mesh);
+      this.scene.remove(p.group);
     }
     this.projectiles = [];
     this.pendingBursts = [];
   }
 
-  private syncStatsFromState(resetMagazine: boolean): void {
-    const weapon = getWeaponById(this.saveState.equippedWeaponId);
+  private syncStatsFromState(resetWeaponCounter: boolean): void {
     this.maxHp = getMaxHp(this.saveState.stats.maxHp);
-    if (this.hp > this.maxHp || resetMagazine) {
+    if (this.hp > this.maxHp || resetWeaponCounter) {
       this.hp = Math.min(this.maxHp, this.hp || this.maxHp);
     }
-    this.maxAmmo = weapon.magazine;
-    this.reloadDuration = Math.max(
-      0.18,
-      weapon.reloadTime * (1 - getReloadReduction(this.saveState.stats.reloadSpeed))
-    );
-    if (resetMagazine) {
-      this.ammo = weapon.magazine;
-      this.isReloading = false;
-      this.reloadTimer = 0;
-      this.shotIndexInMag = 0;
-    } else if (this.ammo > this.maxAmmo) {
-      this.ammo = this.maxAmmo;
+    if (resetWeaponCounter) {
+      this.shotCounter = 0;
     }
   }
 
@@ -575,9 +604,9 @@ export class TurretGameEngine {
     this.camera.aspect = aspect;
     this.camera.updateProjectionMatrix();
 
-    // Responsive framing so 3D turret & 360° arena look balanced on both 9:16 mobile & 1440px desktop
-    const dist = THREE.MathUtils.clamp(16.2 / Math.min(1, aspect * 0.95), 16.0, 22.8);
-    this.baseCamPos.set(0, dist * 0.77, dist * 0.64);
+    // Slightly wider pullback so outer 3D perimeter props frame the arena cleanly
+    const dist = THREE.MathUtils.clamp(17.8 / Math.min(1, aspect * 0.94), 17.5, 24.5);
+    this.baseCamPos.set(0, dist * 0.76, dist * 0.65);
     this.camera.position.copy(this.baseCamPos);
     this.camera.lookAt(0, 0.35, 0.35);
   }
@@ -650,23 +679,30 @@ export class TurretGameEngine {
   public dispose(): void {
     this.stop();
     this.clearCombatEntities();
-    for (const pt of this.particles) {
-      this.scene.remove(pt.mesh);
-    }
+    for (const pt of this.particles) this.scene.remove(pt.mesh);
     this.particles = [];
+    for (const pr of this.pulseRings) {
+      this.scene.remove(pr.mesh);
+      pr.mat.dispose();
+    }
+    this.pulseRings = [];
 
     disposeObject3D(this.turretRoot);
     disposeObject3D(this.rangeRingsGroup);
+    disposeObject3D(this.envPropsGroup);
     this.floorMesh.geometry.dispose();
     this.floorMat.dispose();
     this.floorTex?.dispose();
     this.aimLine.geometry.dispose();
     this.aimLineMat.dispose();
     this.hpArcMat.dispose();
-    this.ammoArcMat.dispose();
+    this.feverArcMat.dispose();
     this.bulletGeo.dispose();
+    this.trailGeo.dispose();
     this.particleGeo.dispose();
+    this.pulseRingGeo.dispose();
     Object.values(this.bulletMats).forEach((m) => m.dispose());
+    Object.values(this.trailMats).forEach((m) => m.dispose());
     Object.values(this.particleMats).forEach((m) => m.dispose());
     this.mats.dispose();
     this.envRT.dispose();
@@ -682,11 +718,9 @@ export class TurretGameEngine {
   public activateFever(): void {
     this.feverTimeLeft = FEVER_DURATION_SEC;
     this.feverGauge = 0;
-    this.isReloading = false;
-    this.reloadTimer = 0;
-    this.ammo = this.maxAmmo;
     this.callbacks.onFeverGaugeChange(0);
     gameAudio.playFever();
+    this.spawnPulseRing(0xf59e0b, 5.2, 0.5);
     this.spawnFloatingText(0, 2.2, 0, '피버타임! 2배 가속', '#B45309', true);
     this.emitSnapshot();
   }
@@ -707,71 +741,76 @@ export class TurretGameEngine {
       this.callbacks.onFeverGaugeChange(this.feverGauge);
     }
 
-    if (autoUnlocked || isFever) {
-      this.triggerShot(false);
-    } else {
-      if (this.isReloading) return;
-      this.triggerShot(true);
-    }
+    // Infinite rapid tap firing — zero ammo cap or reload pause
+    this.triggerShot();
   }
 
-  private triggerShot(consumeAmmo: boolean): void {
+  private triggerShot(): void {
     const weapon = getWeaponById(this.saveState.equippedWeaponId);
-    const isFever = this.feverTimeLeft > 0;
-
-    if (consumeAmmo && !isFever) {
-      if (this.ammo <= 0) {
-        this.startReload();
-        return;
-      }
-      this.ammo -= 1;
-    }
-
     const burstCount = weapon.burstCount ?? 1;
-    this.spawnProjectile(weapon, this.shotIndexInMag === 0);
-    this.shotIndexInMag += 1;
+
+    this.shotCounter += 1;
+    const isGuaranteedCrit = Boolean(
+      weapon.guaranteedCritEvery && this.shotCounter % weapon.guaranteedCritEvery === 0
+    );
+    this.spawnProjectile(weapon, isGuaranteedCrit);
 
     if (burstCount > 1) {
       for (let i = 1; i < burstCount; i++) {
         this.pendingBursts.push({ delay: i * 0.075 });
       }
     }
-
-    if (consumeAmmo && !isFever && this.ammo <= 0) {
-      this.startReload();
-    }
   }
 
-  private startReload(): void {
-    if (this.isReloading) return;
-    this.isReloading = true;
-    this.reloadTimer = 0;
-    this.shotIndexInMag = 0;
+  private spawnPulseRing(colorHex: number, maxScale: number, duration: number): void {
+    if (this.prefersReducedMotion) return;
+    const mat = new THREE.MeshBasicMaterial({
+      color: colorHex,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.78,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(this.pulseRingGeo, mat);
+    mesh.position.y = 0.06;
+    mesh.scale.setScalar(1.3);
+    this.scene.add(mesh);
+    this.pulseRings.push({
+      mesh,
+      mat,
+      life: duration,
+      maxLife: duration,
+      maxScale,
+    });
   }
 
-  private spawnProjectile(weapon: WeaponData, isFirstMagShot: boolean): void {
+  private spawnProjectile(weapon: WeaponData, forceGuaranteedCrit: boolean): void {
     const level = this.saveState.weaponLevels[weapon.id] ?? 1;
-    const baseAtk = getWeaponAtk(weapon, level);
+    const mastery = getMasteryTotals(this.saveState);
+    const baseAtk = getWeaponAtk(weapon, level, mastery.atkMult);
 
-    const critChance = Math.min(1, BASE_CRIT_CHANCE + (weapon.critChanceBonus ?? 0));
-    const critMult = weapon.critMultiplier ?? BASE_CRIT_MULTIPLIER;
-    const isCrit =
-      (Boolean(weapon.firstShotCrit) && isFirstMagShot) || Math.random() < critChance;
+    const critChance = Math.min(
+      1,
+      BASE_CRIT_CHANCE +
+        getCritChanceBonus(this.saveState.stats.critChance) +
+        (weapon.critChanceBonus ?? 0) +
+        mastery.critChance
+    );
+    const critMult = (weapon.critMultiplier ?? BASE_CRIT_MULTIPLIER) + mastery.critDamage;
+    const isCrit = forceGuaranteedCrit || Math.random() < critChance;
     const damage = Math.round(baseAtk * (isCrit ? critMult : 1));
 
-    // Exact Lv.25 / Lv.50 / Lv.100 milestone scaling (1.15x per tier)
     const milestoneTier = Math.min(3, Math.floor(level / 25));
     const evolvedScale = Math.pow(1.15, milestoneTier);
-
-    const mat = isCrit
-      ? this.bulletMats.crit
+    const tierKey = isCrit
+      ? 'crit'
       : milestoneTier === 0
-        ? this.bulletMats.tier0
+        ? 'tier0'
         : milestoneTier === 1
-          ? this.bulletMats.tier1
+          ? 'tier1'
           : milestoneTier === 2
-            ? this.bulletMats.tier2
-            : this.bulletMats.tier3;
+            ? 'tier2'
+            : 'tier3';
 
     let sideOffset = 0;
     if (weapon.dualBarrel) {
@@ -793,15 +832,25 @@ export class TurretGameEngine {
     const startX = cos * muzzleDist + perpX;
     const startZ = sin * muzzleDist + perpZ;
 
-    const mesh = new THREE.Mesh(this.bulletGeo, mat);
-    mesh.scale.setScalar(evolvedScale * (weapon.tier >= 5 ? 1.15 : 0.95));
-    mesh.position.set(startX, 0.98, startZ);
-    mesh.rotation.y = -this.turretAngle;
-    this.scene.add(mesh);
+    // Composite 3D Bullet + Tapered 3D Trail Ribbon
+    const group = new THREE.Group();
+    const bulletMesh = new THREE.Mesh(this.bulletGeo, this.bulletMats[tierKey]);
+    const scaleFactor = evolvedScale * (weapon.tier >= 5 ? 1.15 : 0.95);
+    bulletMesh.scale.setScalar(scaleFactor);
+    group.add(bulletMesh);
 
-    // World speed scaled cleanly from spec projectileSpeed
+    const trailMesh = new THREE.Mesh(this.trailGeo, this.trailMats[tierKey]);
+    const trailLenScale = 0.85 + milestoneTier * 0.35 + (isCrit ? 0.3 : 0);
+    trailMesh.scale.set(trailLenScale, scaleFactor * 0.9, scaleFactor * 0.9);
+    trailMesh.position.set(-0.62 * trailLenScale, 0, 0);
+    group.add(trailMesh);
+
+    group.position.set(startX, 0.98, startZ);
+    group.rotation.y = -this.turretAngle;
+    this.scene.add(group);
+
     const worldSpeed = weapon.projectileSpeed * 0.025;
-    const worldKnockback = (weapon.knockback ?? 0) * 0.022;
+    const worldKnockback = (weapon.knockback ?? 0) * 0.022 * (1 + mastery.knockbackMult);
 
     this.projectiles.push({
       x: startX,
@@ -813,24 +862,41 @@ export class TurretGameEngine {
       knockback: worldKnockback,
       radius: 0.22 * evolvedScale,
       life: 1.5,
-      mesh,
+      group,
     });
 
-    // Position muzzle flash cleanly (including dual barrel side)
     this.weaponRig.muzzleFlash.position.set(muzzleDist, 0.12, sideOffset);
     this.weaponRig.muzzleFlash.visible = true;
     this.muzzleFlashTimer = 0.055;
     gameAudio.playShoot(weapon.soundProfile, isCrit);
   }
 
+  private pickEnemyVariant(): EnemyVariant {
+    const roll = Math.random();
+    const thiefChance = this.saveState.recentStolenGold > 0 ? 0.13 : 0.05;
+    const goldenChance = 0.075;
+    const heavyChance = 0.15;
+    const scoutChance = 0.22;
+
+    if (roll < thiefChance) return 'thief';
+    if (roll < thiefChance + goldenChance) return 'golden';
+    if (roll < thiefChance + goldenChance + heavyChance) return 'heavy';
+    if (roll < thiefChance + goldenChance + heavyChance + scoutChance) return 'scout';
+    return 'normal';
+  }
+
   private spawnEnemy(): void {
     const map = getMapById(this.saveState.currentMapId);
+    const variant = this.pickEnemyVariant();
+    const spec = ENEMY_VARIANTS.find((v) => v.id === variant) ?? ENEMY_VARIANTS[0];
+
     const angle = Math.random() * Math.PI * 2;
     const x = Math.cos(angle) * ARENA_SPAWN_RADIUS;
     const z = Math.sin(angle) * ARENA_SPAWN_RADIUS;
 
     const { group, bodyMeshes, bodyMat } = buildEnemyModel(
       map.id,
+      variant,
       this.mats,
       !this.isSoftwareGl
     );
@@ -839,17 +905,24 @@ export class TurretGameEngine {
     group.rotation.y = -angleToCenter;
     this.scene.add(group);
 
-    const worldSpeed = map.mobSpeed * 0.032 * (0.92 + Math.random() * 0.16);
+    const maxHp = Math.max(10, Math.round(map.mobHp * spec.hpMult));
+    const worldSpeed =
+      map.mobSpeed * 0.032 * spec.speedMult * (0.93 + Math.random() * 0.14);
+    const hitRadius =
+      variant === 'heavy' ? 0.72 : variant === 'scout' ? 0.48 : 0.58 + map.id * 0.03;
 
     this.enemies.push({
       id: this.nextEnemyId++,
+      variant,
       x,
       z,
-      hp: map.mobHp,
-      maxHp: map.mobHp,
-      hitRadius: 0.56 + map.id * 0.04,
+      hp: maxHp,
+      maxHp,
+      goldMult: spec.goldMult,
+      hitRadius,
       speed: worldSpeed,
       hitFlash: 0,
+      squash: 0,
       angle: angleToCenter,
       walkPhase: Math.random() * Math.PI * 2,
       group,
@@ -862,13 +935,13 @@ export class TurretGameEngine {
     x: number,
     y: number,
     z: number,
-    matKey: 'crimson' | 'amber' | 'slate',
+    matKey: 'crimson' | 'amber' | 'emerald' | 'slate',
     count: number
   ): void {
     if (this.prefersReducedMotion) return;
     const mat = this.particleMats[matKey];
     for (let i = 0; i < count; i++) {
-      if (this.particles.length > 48) break;
+      if (this.particles.length > 52) break;
       const mesh = new THREE.Mesh(this.particleGeo, mat);
       const scale = 0.6 + Math.random() * 0.7;
       mesh.scale.setScalar(scale);
@@ -906,8 +979,8 @@ export class TurretGameEngine {
       screenOffsetY: 0,
       text,
       color,
-      life: 0.75,
-      maxLife: 0.75,
+      life: 0.8,
+      maxLife: 0.8,
       bold,
     });
   }
@@ -915,11 +988,15 @@ export class TurretGameEngine {
   private update(dt: number): void {
     const weapon = getWeaponById(this.saveState.equippedWeaponId);
     const map = getMapById(this.saveState.currentMapId);
+    const mastery = getMasteryTotals(this.saveState);
     const isFever = this.feverTimeLeft > 0;
 
-    // 1. Fever timer
+    // 1. Fever & Shockwave cooldown timers
     if (this.feverTimeLeft > 0) {
       this.feverTimeLeft = Math.max(0, this.feverTimeLeft - dt);
+    }
+    if (this.shockwaveCooldown > 0) {
+      this.shockwaveCooldown = Math.max(0, this.shockwaveCooldown - dt);
     }
 
     // 2. Passive HP regeneration
@@ -931,24 +1008,7 @@ export class TurretGameEngine {
       }
     }
 
-    // 3. Reloading progress
-    if (this.isReloading) {
-      if (isFever) {
-        this.isReloading = false;
-        this.ammo = this.maxAmmo;
-        this.reloadTimer = 0;
-      } else {
-        this.reloadTimer += dt;
-        if (this.reloadTimer >= this.reloadDuration) {
-          this.isReloading = false;
-          this.reloadTimer = 0;
-          this.ammo = this.maxAmmo;
-          this.shotIndexInMag = 0;
-        }
-      }
-    }
-
-    // 4. Pending burst shots
+    // 3. Pending burst shots
     for (let i = this.pendingBursts.length - 1; i >= 0; i--) {
       this.pendingBursts[i].delay -= dt;
       if (this.pendingBursts[i].delay <= 0) {
@@ -957,11 +1017,12 @@ export class TurretGameEngine {
       }
     }
 
-    // 5. Enemy Spawning
+    // 4. Enemy Spawning (accelerated by per-map upgrade level)
     this.spawnTimer -= dt;
     if (this.spawnTimer <= 0) {
-      this.spawnTimer = map.spawnInterval;
-      if (this.enemies.length < 28) {
+      const mapLv = this.saveState.mapLevels[map.id] ?? 1;
+      this.spawnTimer = getEffectiveSpawnInterval(map, mapLv);
+      if (this.enemies.length < 34) {
         this.spawnEnemy();
       }
     }
@@ -984,7 +1045,10 @@ export class TurretGameEngine {
       while (diff > Math.PI) diff -= Math.PI * 2;
       while (diff < -Math.PI) diff += Math.PI * 2;
 
-      const baseTurnDeg = getTurnSpeedDeg(this.saveState.stats.turnSpeed);
+      const baseTurnDeg = getTurnSpeedDeg(
+        this.saveState.stats.turnSpeed,
+        mastery.turnSpeedMult
+      );
       const turnMult = (weapon.turnSpeedMult ?? 1) * (isFever ? 2 : 1);
       const maxStep = (((baseTurnDeg * turnMult) * Math.PI) / 180) * dt;
 
@@ -1022,16 +1086,16 @@ export class TurretGameEngine {
     this.aimLine.geometry.attributes.position.needsUpdate = true;
     this.aimLineMat.color.setHex(isFever ? 0xd97706 : 0x94a3b8);
 
-    // 7. Auto-Fire logic
+    // 7. Auto-Fire logic (infinite ammo, zero reload interruption)
     const autoFireRate = getAutoFireRate(this.saveState.stats.autoFire);
-    if (autoFireRate > 0 && !this.isReloading && nearestEnemy && aimAligned) {
+    if (autoFireRate > 0 && nearestEnemy && aimAligned) {
       const effectiveRate =
         autoFireRate * (weapon.autoFireMult ?? 1) * (isFever ? 2 : 1);
       const interval = 1 / Math.max(0.1, effectiveRate);
       this.autoFireTimer += dt;
       if (this.autoFireTimer >= interval) {
         this.autoFireTimer = 0;
-        this.triggerShot(true);
+        this.triggerShot();
       }
     } else {
       this.autoFireTimer = Math.min(this.autoFireTimer, 0.25);
@@ -1043,10 +1107,10 @@ export class TurretGameEngine {
       p.x += p.vx * dt;
       p.z += p.vz * dt;
       p.life -= dt;
-      p.mesh.position.set(p.x, 0.96, p.z);
+      p.group.position.set(p.x, 0.96, p.z);
 
-      if (p.life <= 0 || p.x * p.x + p.z * p.z > 130) {
-        this.scene.remove(p.mesh);
+      if (p.life <= 0 || p.x * p.x + p.z * p.z > 135) {
+        this.scene.remove(p.group);
         this.projectiles.splice(i, 1);
         continue;
       }
@@ -1061,14 +1125,16 @@ export class TurretGameEngine {
           hit = true;
           e.hp -= p.damage;
           e.hitFlash = 0.1;
+          e.squash = 1.0; // Impact squash punch!
           for (const m of e.bodyMeshes) {
             m.material = this.mats.hitFlashMat;
           }
 
           if (p.knockback > 0) {
+            const kbScale = e.variant === 'heavy' ? 0.5 : 1.0;
             const dCenter = Math.hypot(e.x, e.z) || 1;
-            e.x += (e.x / dCenter) * p.knockback;
-            e.z += (e.z / dCenter) * p.knockback;
+            e.x += (e.x / dCenter) * p.knockback * kbScale;
+            e.z += (e.z / dCenter) * p.knockback * kbScale;
           }
 
           this.spawnFloatingText(
@@ -1081,16 +1147,62 @@ export class TurretGameEngine {
           );
 
           if (e.hp <= 0) {
-            const reward = Math.floor(map.killGold * (isFever ? 2 : 1));
+            const baseKillReward = Math.floor(
+              map.killGold * e.goldMult * (isFever ? 2 : 1) * (1 + mastery.goldMult)
+            );
+            let finalReward = baseKillReward;
+            let clearStolen = false;
+
+            if (e.variant === 'thief' && this.saveState.recentStolenGold > 0) {
+              const recovered = Math.floor(this.saveState.recentStolenGold * 1.5);
+              finalReward = Math.max(baseKillReward, recovered);
+              clearStolen = true;
+            }
+
             this.scene.remove(e.group);
             disposeObject3D(e.group);
             this.enemies.splice(j, 1);
 
-            this.spawnParticles3D(e.x, 0.65, e.z, 'crimson', 6);
-            this.spawnParticles3D(e.x, 0.85, e.z, 'amber', 3);
-            this.spawnFloatingText(e.x, 2.05, e.z, `+${formatGold(reward)}`, '#B45309', true);
-            gameAudio.playKill();
-            this.callbacks.onGoldChange(reward, true);
+            if (e.variant === 'golden') {
+              this.spawnParticles3D(e.x, 0.75, e.z, 'amber', 12);
+              this.spawnFloatingText(
+                e.x,
+                2.25,
+                e.z,
+                `황금 처치! +${formatGold(finalReward)}`,
+                '#B45309',
+                true
+              );
+              gameAudio.playSpecialKill();
+            } else if (e.variant === 'thief') {
+              this.spawnParticles3D(e.x, 0.75, e.z, 'emerald', 8);
+              this.spawnParticles3D(e.x, 0.85, e.z, 'amber', 6);
+              this.spawnFloatingText(
+                e.x,
+                2.25,
+                e.z,
+                clearStolen
+                  ? `약탈금 1.5배 회수! +${formatGold(finalReward)}`
+                  : `도둑 처치! +${formatGold(finalReward)}`,
+                '#047857',
+                true
+              );
+              gameAudio.playSpecialKill();
+            } else {
+              this.spawnParticles3D(e.x, 0.65, e.z, 'crimson', 6);
+              this.spawnParticles3D(e.x, 0.85, e.z, 'amber', 3);
+              this.spawnFloatingText(
+                e.x,
+                2.05,
+                e.z,
+                `+${formatGold(finalReward)}`,
+                '#B45309',
+                true
+              );
+              gameAudio.playKill();
+            }
+
+            this.callbacks.onKill(finalReward, e.variant, clearStolen);
           } else {
             this.spawnParticles3D(p.x, 0.8, p.z, 'slate', 2);
           }
@@ -1099,12 +1211,12 @@ export class TurretGameEngine {
       }
 
       if (hit) {
-        this.scene.remove(p.mesh);
+        this.scene.remove(p.group);
         this.projectiles.splice(i, 1);
       }
     }
 
-    // 9. Enemies movement, walk cycle & center contact
+    // 9. Enemies movement, stride, squash recovery & center contact
     const nowMs = Date.now();
     this.lootHitTimestamps = this.lootHitTimestamps.filter((ts) => nowMs - ts < 12000);
 
@@ -1119,12 +1231,17 @@ export class TurretGameEngine {
         }
       }
 
+      // Smooth squash & stretch recovery on hit
+      e.squash = THREE.MathUtils.damp(e.squash, 0, 16, dt);
+      const sx = 1 + e.squash * 0.24;
+      const sy = 1 - e.squash * 0.28;
+      e.group.scale.set(sx, sy, sx);
+
       const dist = Math.hypot(e.x, e.z) || 1;
       e.angle = Math.atan2(-e.z, -e.x);
       e.x += (-e.x / dist) * e.speed * dt;
       e.z += (-e.z / dist) * e.speed * dt;
 
-      // Subtle grounded stride animation
       e.walkPhase += dt * (e.speed * 4.5);
       const bobY = this.prefersReducedMotion ? 0 : Math.abs(Math.sin(e.walkPhase)) * 0.08;
       const tiltZ = this.prefersReducedMotion ? 0 : Math.sin(e.walkPhase) * 0.06;
@@ -1137,21 +1254,27 @@ export class TurretGameEngine {
         disposeObject3D(e.group);
         this.enemies.splice(i, 1);
 
-        this.hp = Math.max(0, this.hp - map.mobDamage);
+        const hitDamage =
+          e.variant === 'heavy' ? Math.round(map.mobDamage * 1.4) : map.mobDamage;
+        this.hp = Math.max(0, this.hp - hitDamage);
         this.shakeTimer = this.prefersReducedMotion ? 0 : 0.22;
         gameAudio.playLootHit();
 
+        // If HP hits 0 while shockwave is cooling down, turret takes heavier vulnerable loot hit
+        const vulnerableMult = this.hp <= 0 && this.shockwaveCooldown > 0 ? 1.35 : 1.0;
         const stolen = calculateStolenGold(
           this.saveState.gold,
           map,
-          this.saveState.stats.lootResist
+          this.saveState.stats.lootResist,
+          mastery.lootResist,
+          vulnerableMult
         );
 
         if (stolen > 0) {
-          this.callbacks.onGoldChange(-stolen, false, stolen);
+          this.callbacks.onLootTaken(stolen);
           this.spawnFloatingText(0, 2.3, 0, `-${formatGold(stolen)} 약탈`, '#DC2626', true);
         } else {
-          this.spawnFloatingText(0, 2.3, 0, `-${map.mobDamage} HP`, '#DC2626', true);
+          this.spawnFloatingText(0, 2.3, 0, `-${hitDamage} HP`, '#DC2626', true);
         }
 
         this.spawnParticles3D(0, 0.8, 0, 'crimson', 8);
@@ -1161,19 +1284,34 @@ export class TurretGameEngine {
           this.callbacks.onConsecutiveLootWarning(this.lootHitTimestamps.length);
         }
 
+        // Strategic Emergency Shockwave with 15s Cooldown
         if (this.hp <= 0) {
-          this.hp = Math.round(this.maxHp * 0.65);
-          for (const other of this.enemies) {
-            const od = Math.hypot(other.x, other.z) || 1;
-            other.x += (other.x / od) * 2.6;
-            other.z += (other.z / od) * 2.6;
+          if (this.shockwaveCooldown <= 0) {
+            this.shockwaveCooldown = SHOCKWAVE_COOLDOWN_SEC;
+            this.hp = Math.round(this.maxHp * 0.65);
+            this.spawnPulseRing(0xdc2626, 6.2, 0.45);
+            for (const other of this.enemies) {
+              const od = Math.hypot(other.x, other.z) || 1;
+              other.x += (other.x / od) * 3.2;
+              other.z += (other.z / od) * 3.2;
+            }
+            this.spawnFloatingText(0, 2.65, 0, '긴급 충격파 방출!', '#B45309', true);
+          } else {
+            this.hp = Math.round(this.maxHp * 0.3);
+            this.spawnFloatingText(
+              0,
+              2.65,
+              0,
+              `충격파 대기 중 (${Math.ceil(this.shockwaveCooldown)}초)`,
+              '#DC2626',
+              true
+            );
           }
-          this.spawnFloatingText(0, 2.6, 0, '긴급 충격파 방출', '#B45309', true);
         }
       }
     }
 
-    // 10. Update 3D Floor HP & Reload Arcs (zero-GC drawRange)
+    // 10. Update 3D Floor HP & Fever Gauge Arcs
     const hpRatio = Math.max(0, Math.min(1, this.hp / Math.max(1, this.maxHp)));
     this.hpArcMesh.geometry.setDrawRange(0, Math.round(hpRatio * RING_SEGMENTS) * 6);
     this.hpArcMat.color.setHex(
@@ -1181,16 +1319,13 @@ export class TurretGameEngine {
     );
 
     if (isFever) {
-      this.ammoArcMesh.geometry.setDrawRange(0, RING_SEGMENTS * 6);
-      this.ammoArcMat.color.setHex(0xf59e0b);
-    } else if (this.isReloading) {
-      const prog = Math.min(1, this.reloadTimer / Math.max(0.05, this.reloadDuration));
-      this.ammoArcMesh.geometry.setDrawRange(0, Math.round(prog * RING_SEGMENTS) * 6);
-      this.ammoArcMat.color.setHex(0x2563eb);
+      const remRatio = Math.max(0, Math.min(1, this.feverTimeLeft / FEVER_DURATION_SEC));
+      this.feverArcMesh.geometry.setDrawRange(0, Math.round(remRatio * RING_SEGMENTS) * 6);
+      this.feverArcMat.color.setHex(0xf59e0b);
     } else {
-      const ammoRatio = Math.max(0, Math.min(1, this.ammo / Math.max(1, this.maxAmmo)));
-      this.ammoArcMesh.geometry.setDrawRange(0, Math.round(ammoRatio * RING_SEGMENTS) * 6);
-      this.ammoArcMat.color.setHex(0xd97706);
+      const feverRatio = Math.max(0, Math.min(1, this.feverGauge / 100));
+      this.feverArcMesh.geometry.setDrawRange(0, Math.round(feverRatio * RING_SEGMENTS) * 6);
+      this.feverArcMat.color.setHex(this.feverGauge >= 100 ? 0xf59e0b : 0xd97706);
     }
 
     // 11. Muzzle flash & Camera shake decay
@@ -1213,7 +1348,23 @@ export class TurretGameEngine {
       this.camera.position.copy(this.baseCamPos);
     }
 
-    // 12. 3D Particles physics
+    // 12. 3D Pulse Rings update (Reload-complete & Shockwave)
+    for (let i = this.pulseRings.length - 1; i >= 0; i--) {
+      const pr = this.pulseRings[i];
+      pr.life -= dt;
+      if (pr.life <= 0) {
+        this.scene.remove(pr.mesh);
+        pr.mat.dispose();
+        this.pulseRings.splice(i, 1);
+      } else {
+        const t = 1 - pr.life / pr.maxLife;
+        const scale = 1.3 + (pr.maxScale - 1.3) * (1 - Math.pow(1 - t, 3));
+        pr.mesh.scale.setScalar(scale);
+        pr.mat.opacity = (1 - t) * 0.72;
+      }
+    }
+
+    // 13. 3D Particles physics
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const pt = this.particles[i];
       pt.vy -= 11.5 * dt;
@@ -1229,8 +1380,7 @@ export class TurretGameEngine {
       pt.mesh.position.set(pt.x, pt.y, pt.z);
       pt.mesh.rotation.x += dt * 7;
       pt.mesh.rotation.y += dt * 6;
-      const s = Math.max(0.01, pt.life / pt.maxLife);
-      pt.mesh.scale.setScalar(s);
+      pt.mesh.scale.setScalar(Math.max(0.01, pt.life / pt.maxLife));
 
       if (pt.life <= 0) {
         this.scene.remove(pt.mesh);
@@ -1238,7 +1388,7 @@ export class TurretGameEngine {
       }
     }
 
-    // 13. Floating texts & tap ripples
+    // 14. Floating texts & tap ripples
     for (let i = this.floatingTexts.length - 1; i >= 0; i--) {
       const ft = this.floatingTexts[i];
       ft.screenOffsetY -= 38 * dt;
@@ -1251,7 +1401,7 @@ export class TurretGameEngine {
       if (this.tapRipples[i].life <= 0) this.tapRipples.splice(i, 1);
     }
 
-    // 14. Periodic HUD snapshot
+    // 15. Periodic HUD snapshot
     this.snapshotTimer += dt;
     if (this.snapshotTimer >= 0.08) {
       this.snapshotTimer = 0;
@@ -1282,7 +1432,7 @@ export class TurretGameEngine {
       ctx.stroke();
     }
 
-    // 2. Enemy mini HP bars & nearest target lock-on indicator
+    // 2. Enemy mini HP bars, special tags (황금/도둑), & lock-on reticle
     let nearest: Enemy3D | null = null;
     let minD = Infinity;
     for (const e of this.enemies) {
@@ -1292,13 +1442,30 @@ export class TurretGameEngine {
         nearest = e;
       }
 
+      if (e.variant === 'golden' || e.variant === 'thief') {
+        const tagPos = this.projectToScreen(e.x, 1.85, e.z);
+        ctx.font = '700 13px "Outfit", "Noto Sans KR", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = 'rgba(248, 250, 252, 0.94)';
+        const label = e.variant === 'golden' ? '황금 8배' : '도둑';
+        ctx.strokeText(label, tagPos.x, tagPos.y);
+        ctx.fillStyle = e.variant === 'golden' ? '#B45309' : '#047857';
+        ctx.fillText(label, tagPos.x, tagPos.y);
+      }
+
       if (e.hp < e.maxHp) {
         const pos = this.projectToScreen(e.x, 1.55, e.z);
-        const barW = 34;
+        const barW = e.variant === 'heavy' ? 42 : 34;
         const barH = 4;
         ctx.fillStyle = 'rgba(15, 23, 42, 0.18)';
         ctx.fillRect(pos.x - barW / 2, pos.y, barW, barH);
-        ctx.fillStyle = '#DC2626';
+        ctx.fillStyle =
+          e.variant === 'golden'
+            ? '#D97706'
+            : e.variant === 'thief'
+              ? '#059669'
+              : '#DC2626';
         ctx.fillRect(pos.x - barW / 2, pos.y, barW * Math.max(0, e.hp / e.maxHp), barH);
       }
     }
@@ -1312,22 +1479,26 @@ export class TurretGameEngine {
       ctx.stroke();
     }
 
-    // 3. Ammo / Reload status directly below 3D turret base
+    // 3. Fever status directly below 3D turret base
     const baseLabelPos = this.projectToScreen(0, 0.05, 2.05);
     ctx.font = '600 13px "Outfit", "Noto Sans KR", sans-serif';
     ctx.textAlign = 'center';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(248, 250, 252, 0.88)';
+    let baseText = `피버 ${Math.round(this.feverGauge)}%`;
+    let baseColor = '#334155';
     if (this.feverTimeLeft > 0) {
-      ctx.fillStyle = '#B45309';
-      ctx.fillText(`피버 ${this.feverTimeLeft.toFixed(1)}초`, baseLabelPos.x, baseLabelPos.y + 8);
-    } else if (this.isReloading) {
-      ctx.fillStyle = '#2563EB';
-      ctx.fillText('장전 중', baseLabelPos.x, baseLabelPos.y + 8);
-    } else {
-      ctx.fillStyle = '#475569';
-      ctx.fillText(`${this.ammo} / ${this.maxAmmo}`, baseLabelPos.x, baseLabelPos.y + 8);
+      baseText = `피버 ${this.feverTimeLeft.toFixed(1)}초`;
+      baseColor = '#B45309';
+    } else if (this.feverGauge >= 100) {
+      baseText = '피버 준비 완료!';
+      baseColor = '#B45309';
     }
+    ctx.strokeText(baseText, baseLabelPos.x, baseLabelPos.y + 8);
+    ctx.fillStyle = baseColor;
+    ctx.fillText(baseText, baseLabelPos.x, baseLabelPos.y + 8);
 
-    // 4. Floating damage & gold texts (crisp light-halo stroke on white studio)
+    // 4. Floating damage & gold texts
     for (const ft of this.floatingTexts) {
       const pos = this.projectToScreen(ft.wx, ft.wy, ft.wz);
       const y = pos.y + ft.screenOffsetY;
@@ -1347,14 +1518,9 @@ export class TurretGameEngine {
     this.callbacks.onSnapshot({
       hp: Math.round(this.hp),
       maxHp: Math.round(this.maxHp),
-      ammo: this.ammo,
-      maxAmmo: this.maxAmmo,
-      isReloading: this.isReloading,
-      reloadProgress: this.isReloading
-        ? Math.min(1, this.reloadTimer / Math.max(0.05, this.reloadDuration))
-        : 1,
       feverGauge: Math.round(this.feverGauge),
       feverTimeLeft: Number(this.feverTimeLeft.toFixed(1)),
+      shockwaveCooldown: Number(this.shockwaveCooldown.toFixed(1)),
       estimatedGoldPerMin: estimateGoldPerMinute(this.saveState, this.feverTimeLeft > 0),
       enemyCount: this.enemies.length,
       recentStolenGold: this.saveState.recentStolenGold,

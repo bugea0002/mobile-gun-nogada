@@ -73,6 +73,12 @@ export function BattleArena({
       <div className="pointer-events-none absolute top-3 left-3 sm:left-4 flex flex-col gap-0.5">
         <div className="text-[13px] font-semibold text-[#0F172A] tabular-nums">
           {equippedWeapon.name} Lv.{weaponLevel} · 체력 {snapshot.hp}/{snapshot.maxHp}
+          {snapshot.shockwaveCooldown > 0 && (
+            <span className="text-[#DC2626]">
+              {' '}
+              · 충격파 {Math.ceil(snapshot.shockwaveCooldown)}초
+            </span>
+          )}
         </div>
         <div className="text-[13px] text-[#475569] tabular-nums">
           {autoUnlocked ? '자동 사격 가동 중 · 탭 시 추가 발사' : '화면을 탭해 수동 발사하세요'}

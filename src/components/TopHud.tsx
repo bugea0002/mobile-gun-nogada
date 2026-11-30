@@ -6,6 +6,7 @@ interface TopHudProps {
   gold: number;
   goldPerMin: number;
   currentMap: MapData;
+  unlockedMaps: number[];
   adFree: boolean;
   soundEnabled: boolean;
   onChangeMap: (mapId: number) => void;
@@ -17,14 +18,17 @@ export function TopHud({
   gold,
   goldPerMin,
   currentMap,
+  unlockedMaps,
   adFree,
   soundEnabled,
   onChangeMap,
   onToggleSound,
   onOpenSettings,
 }: TopHudProps) {
-  const canGoPrev = currentMap.id > 1;
-  const canGoNext = currentMap.id < MAPS.length;
+  const prevMapId = currentMap.id - 1;
+  const nextMapId = currentMap.id + 1;
+  const canGoPrev = prevMapId >= 1 && unlockedMaps.includes(prevMapId);
+  const canGoNext = nextMapId <= MAPS.length && unlockedMaps.includes(nextMapId);
 
   return (
     <header className="shrink-0 h-[12%] min-h-[76px] lg:h-[68px] lg:min-h-[68px] bg-[#FFFFFF] border-b border-[#0F172A]/10 px-3 sm:px-5 flex items-center justify-between gap-3">
@@ -49,11 +53,11 @@ export function TopHud({
         </span>
       </div>
 
-      {/* Center: Map Switcher */}
+      {/* Center: Unlocked Map Switcher */}
       <div className="flex items-center gap-1 sm:gap-2 shrink-0">
         <button
           type="button"
-          onClick={() => canGoPrev && onChangeMap(currentMap.id - 1)}
+          onClick={() => canGoPrev && onChangeMap(prevMapId)}
           disabled={!canGoPrev}
           aria-label="이전 안전 맵으로 이동"
           className="btn-snappy min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[#0F172A] hover:bg-[#0F172A]/6 disabled:opacity-30 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-[#D97706]"
@@ -72,16 +76,16 @@ export function TopHud({
 
         <button
           type="button"
-          onClick={() => canGoNext && onChangeMap(currentMap.id + 1)}
+          onClick={() => canGoNext && onChangeMap(nextMapId)}
           disabled={!canGoNext}
-          aria-label="다음 상위 맵으로 이동"
+          aria-label="다음 해금된 맵으로 이동"
           className="btn-snappy min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[#0F172A] hover:bg-[#0F172A]/6 disabled:opacity-30 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-[#D97706]"
         >
           <ChevronRight className="w-5 h-5" />
         </button>
       </div>
 
-      {/* Right: Utility Controls (Sound + Settings) */}
+      {/* Right: Utility Controls */}
       <div className="flex items-center gap-1 shrink-0">
         <button
           type="button"

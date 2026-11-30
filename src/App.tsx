@@ -7,7 +7,9 @@ import { TopHud } from './components/TopHud';
 import { gameAudio } from './game/audio';
 import {
   MAPS,
+  MAX_MAP_LEVEL,
   MAX_WEAPON_LEVEL,
+  MILESTONE_QUESTS,
   STATS,
   calculateBulkUpgrade,
   calculateOfflineSettlement,
@@ -15,7 +17,10 @@ import {
   estimateGoldPerMinute,
   formatGold,
   getMapById,
+  getMapSpawnMultiplier,
+  getMapUpgradeCost,
   getMaxHp,
+  getQuestProgress,
   getStatUpgradeCost,
   getWeaponById,
   getWeaponUpgradeCost,
@@ -27,6 +32,7 @@ import {
   BattleSnapshot,
   BottomTabId,
   BuyMultiplier,
+  EnemyVariant,
   OfflineReport,
   SaveState,
   StatId,
@@ -52,17 +58,13 @@ export default function App() {
   });
 
   const [snapshot, setSnapshot] = useState<BattleSnapshot>(() => {
-    const weapon = getWeaponById(initialLoad.state.equippedWeaponId);
     const maxHp = getMaxHp(initialLoad.state.stats.maxHp);
     return {
       hp: maxHp,
       maxHp,
-      ammo: weapon.magazine,
-      maxAmmo: weapon.magazine,
-      isReloading: false,
-      reloadProgress: 1,
       feverGauge: initialLoad.state.feverGauge,
       feverTimeLeft: 0,
+      shockwaveCooldown: 0,
       estimatedGoldPerMin: estimateGoldPerMinute(initialLoad.state, false),
       enemyCount: 0,
       recentStolenGold: initialLoad.state.recentStolenGold,
@@ -104,18 +106,30 @@ export default function App() {
       if (engineRef.current) return;
 
       const engine = new TurretGameEngine(container, overlayCanvas, saveRef.current, {
-        onGoldChange: (delta, isKillReward, stolenAmount) => {
+        onKill: (rewardGold: number, variant: EnemyVariant, clearStolenGold: boolean) => {
           setSaveState((prev) => {
-            const nextGold = Math.max(0, prev.gold + delta);
             const nextState: SaveState = {
               ...prev,
-              gold: nextGold,
-              totalEarnedGold: isKillReward ? prev.totalEarnedGold + delta : prev.totalEarnedGold,
-              totalKills: isKillReward ? prev.totalKills + 1 : prev.totalKills,
-              recentStolenGold:
-                stolenAmount && stolenAmount > 0
-                  ? prev.recentStolenGold + stolenAmount
-                  : prev.recentStolenGold,
+              gold: prev.gold + rewardGold,
+              totalEarnedGold: prev.totalEarnedGold + rewardGold,
+              totalKills: prev.totalKills + 1,
+              variantKills: {
+                ...prev.variantKills,
+                [variant]: (prev.variantKills[variant] ?? 0) + 1,
+              },
+              recentStolenGold: clearStolenGold ? 0 : prev.recentStolenGold,
+            };
+            saveRef.current = nextState;
+            engine.syncState(nextState);
+            return nextState;
+          });
+        },
+        onLootTaken: (stolenAmount: number) => {
+          setSaveState((prev) => {
+            const nextState: SaveState = {
+              ...prev,
+              gold: Math.max(0, prev.gold - stolenAmount),
+              recentStolenGold: prev.recentStolenGold + stolenAmount,
             };
             saveRef.current = nextState;
             engine.syncState(nextState);
@@ -178,11 +192,86 @@ export default function App() {
   const handleChangeMap = useCallback(
     (mapId: number) => {
       const clamped = Math.max(1, Math.min(MAPS.length, mapId));
+      if (!saveRef.current.unlockedMaps.includes(clamped)) return;
       if (clamped === saveRef.current.currentMapId) return;
       const target = getMapById(clamped);
       setShowRetreatBanner(false);
       commitState((prev) => ({ ...prev, currentMapId: clamped }), { mapChanged: true });
       showToast(`${target.name} 구역으로 이동했습니다`);
+    },
+    [commitState, showToast]
+  );
+
+  const handleUnlockMap = useCallback(
+    (mapId: number) => {
+      const target = getMapById(mapId);
+      const prev = saveRef.current;
+      if (prev.unlockedMaps.includes(mapId)) return;
+      if (prev.gold < target.unlockCost) return;
+
+      gameAudio.playUpgrade();
+      setShowRetreatBanner(false);
+      commitState(
+        (s) => ({
+          ...s,
+          gold: Math.max(0, s.gold - target.unlockCost),
+          unlockedMaps: [...s.unlockedMaps, mapId],
+          currentMapId: mapId,
+        }),
+        { mapChanged: true }
+      );
+      showToast(`${target.name} 구역 해금 및 이동 완료`);
+    },
+    [commitState, showToast]
+  );
+
+  const handleUpgradeMap = useCallback(
+    (mapId: number) => {
+      const target = getMapById(mapId);
+      const prev = saveRef.current;
+      if (!prev.unlockedMaps.includes(mapId)) return;
+      const currentLv = prev.mapLevels[mapId] ?? 1;
+      const bulk = calculateBulkUpgrade(
+        currentLv,
+        MAX_MAP_LEVEL,
+        prev.gold,
+        buyMultiplier,
+        (lv) => getMapUpgradeCost(target, lv)
+      );
+      if (!bulk.canAfford || bulk.isMaxed || bulk.count <= 0) return;
+
+      const nextLv = currentLv + bulk.count;
+      const mult = getMapSpawnMultiplier(nextLv);
+      gameAudio.playUpgrade();
+      commitState((s) => ({
+        ...s,
+        gold: Math.max(0, s.gold - bulk.totalCost),
+        mapLevels: {
+          ...s.mapLevels,
+          [mapId]: nextLv,
+        },
+      }));
+      showToast(`${target.name} Lv.${nextLv} · 스폰 속도 x${mult.toFixed(2)}`);
+    },
+    [buyMultiplier, commitState, showToast]
+  );
+
+  const handleClaimMilestone = useCallback(
+    (questId: string) => {
+      const quest = MILESTONE_QUESTS.find((q) => q.id === questId);
+      if (!quest) return;
+      const prev = saveRef.current;
+      if (prev.claimedMilestones.includes(questId)) return;
+      if (getQuestProgress(prev, quest) < quest.target) return;
+
+      gameAudio.playSpecialKill();
+      commitState((s) => ({
+        ...s,
+        gold: s.gold + quest.rewardGold,
+        totalEarnedGold: s.totalEarnedGold + quest.rewardGold,
+        claimedMilestones: [...s.claimedMilestones, questId],
+      }));
+      showToast(`마일스톤 보상 ${formatGold(quest.rewardGold)} 수령`);
     },
     [commitState, showToast]
   );
@@ -282,7 +371,9 @@ export default function App() {
         },
       }));
 
-      if (crossedMilestone) {
+      if (nextLv >= MAX_WEAPON_LEVEL && currentLv < MAX_WEAPON_LEVEL) {
+        showToast(`${weapon.name} 마스터 달성! ${weapon.mastery.label}`);
+      } else if (crossedMilestone) {
         const milestone = Math.floor(nextLv / 25) * 25;
         showToast(`${weapon.name} Lv.${milestone} 돌파! 공격력 1.5배 및 탄환 진화`);
       }
@@ -301,7 +392,7 @@ export default function App() {
             : '보상형 광고(MVP)로 피버타임 발동'
         );
       } else {
-        showToast('피버타임 발동! 무한 탄창 및 2배 가속');
+        showToast('피버타임 발동! 15초간 연사·회전·골드 2배');
       }
     },
     [snapshot.feverTimeLeft, showToast]
@@ -385,6 +476,7 @@ export default function App() {
         gold={saveState.gold}
         goldPerMin={snapshot.estimatedGoldPerMin}
         currentMap={currentMap}
+        unlockedMaps={saveState.unlockedMaps}
         adFree={saveState.adFree}
         soundEnabled={saveState.soundEnabled}
         onChangeMap={handleChangeMap}
@@ -418,7 +510,10 @@ export default function App() {
           onUnlockWeapon={handleUnlockWeapon}
           onEquipWeapon={handleEquipWeapon}
           onUpgradeWeapon={handleUpgradeWeapon}
+          onUnlockMap={handleUnlockMap}
           onSelectMap={handleChangeMap}
+          onUpgradeMap={handleUpgradeMap}
+          onClaimMilestone={handleClaimMilestone}
           onClaimSupplyBox={handleClaimSupplyBox}
           onTriggerFeverAd={() => handleTriggerFever(true)}
           onToggleAdFree={handleToggleAdFree}
